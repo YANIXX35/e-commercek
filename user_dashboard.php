@@ -1,421 +1,342 @@
 <?php
 ob_start();
-require_once 'config.php';
 session_start();
+require_once 'config.php';
 
-// Vérifier si l'utilisateur est connecté
+// Vérifier connexion
 if (!isset($_SESSION['user_id'])) {
     header("Location: login.php");
     exit();
 }
 
-// Rediriger l'admin vers son dashboard
-if ($_SESSION['role'] === 'admin') {
-    header("Location: admin_dashboard.php");
-    exit();
-}
+$user_id = $_SESSION['user_id'];
+$user_name = $_SESSION['username'] ?? 'Utilisateur';
 
-// Rediriger vers le nouveau dashboard moderne
-header("Location: user_dashboard_modern.php");
-exit();
-
-$userName = $_SESSION['username'] ?? 'Utilisateur';
-$userEmail = $_SESSION['email'] ?? '';
-$userId = $_SESSION['user_id'];
-
-date_default_timezone_set('GMT');
-$dateTime = date('H:i A \o\n l, F j, Y', time());
-
+// Connexion DB
 global $pdo;
-try {
-    if (!$pdo) {
-        $pdo = new PDO("mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=utf8", DB_USER, DB_PASS);
-        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    }
-
-    // Récupérer les commandes de l'utilisateur
-    $stmt = $pdo->prepare("SELECT order_id, status, total_amount, created_at FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 10");
-    $stmt->execute([$userId]);
-    $orders = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Compter les commandes par statut
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM orders WHERE user_id = ? AND status = 'pending'");
-    $stmt->execute([$userId]);
-    $pendingOrders = $stmt->fetchColumn();
-
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM orders WHERE user_id = ? AND status = 'completed'");
-    $stmt->execute([$userId]);
-    $completedOrders = $stmt->fetchColumn();
-
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM orders WHERE user_id = ?");
-    $stmt->execute([$userId]);
-    $totalOrders = $stmt->fetchColumn();
-
-    // Récupérer les produits dans le panier
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM cart WHERE user_id = ?");
-    $stmt->execute([$userId]);
-    $cartCount = $stmt->fetchColumn();
-
-    // Récupérer les produits favoris (wishlist)
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM wishlist WHERE user_id = ?");
-    $stmt->execute([$userId]);
-    $wishlistCount = $stmt->fetchColumn();
-
-    // Récupérer les informations du profil
-    $stmt = $pdo->prepare("SELECT * FROM users WHERE user_id = ?");
-    $stmt->execute([$userId]);
-    $userInfo = $stmt->fetch(PDO::FETCH_ASSOC);
-
-    // Gestion de la mise à jour du profil
-    if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['update_profile'])) {
-        $newUsername = trim($_POST['username']);
-        $newEmail = trim($_POST['email']);
-        $newPassword = trim($_POST['new_password']);
-
-        if (!empty($newPassword)) {
-            $hashedPassword = password_hash($newPassword, PASSWORD_DEFAULT);
-            $stmt = $pdo->prepare("UPDATE users SET username = ?, email = ?, password = ?, updated_at = NOW() WHERE user_id = ?");
-            $stmt->execute([$newUsername, $newEmail, $hashedPassword, $userId]);
-        } else {
-            $stmt = $pdo->prepare("UPDATE users SET username = ?, email = ?, updated_at = NOW() WHERE user_id = ?");
-            $stmt->execute([$newUsername, $newEmail, $userId]);
-        }
-        $_SESSION['username'] = $newUsername;
-        $_SESSION['email'] = $newEmail;
-        header("Location: user_dashboard.php?message=Profil mis à jour avec succès");
-        exit;
-    }
-
-} catch (PDOException $e) {
-    die("Erreur de connexion : " . $e->getMessage());
+if (!$pdo) {
+    $pdo = new PDO("mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=utf8", DB_USER, DB_PASS);
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 }
+
+// === CRÉER DOSSIERS UPLOAD (UNE FOIS) ===
+$dirs = ['uploads/products', 'uploads/blogs'];
+foreach ($dirs as $dir) {
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+}
+
+// === SUPPRESSION PRODUIT ===
+if (isset($_GET['delete_product'])) {
+    $product_id = intval($_GET['delete_product']);
+    // Vérifier que c'est bien son produit
+    $stmt = $pdo->prepare("SELECT photo FROM products WHERE product_id = ? AND user_id = ?");
+    $stmt->execute([$product_id, $user_id]);
+    $product = $stmt->fetch();
+
+    if ($product) {
+        // Suppression douce (soft delete)
+        $pdo->prepare("UPDATE products SET deleted = 1 WHERE product_id = ?")->execute([$product_id]);
+        // Supprimer image
+        if ($product['photo'] && file_exists($product['photo'])) {
+            unlink($product['photo']);
+        }
+        $success = "Produit supprimé !";
+    }
+}
+
+// === SUPPRESSION BLOG ===
+if (isset($_GET['delete_blog'])) {
+    $blog_id = intval($_GET['delete_blog']);
+    $stmt = $pdo->prepare("SELECT image FROM blog WHERE blog_id = ? AND author_id = ?");
+    $stmt->execute([$blog_id, $user_id]);
+    $blog = $stmt->fetch();
+
+    if ($blog) {
+        $pdo->prepare("DELETE FROM blog WHERE blog_id = ?")->execute([$blog_id]);
+        if ($blog['image'] && file_exists($blog['image'])) {
+            unlink($blog['image']);
+        }
+        $blog_success = "Article supprimé !";
+    }
+}
+
+// === AJOUT PRODUIT ===
+if (isset($_POST['add_product'])) {
+    $name = trim($_POST['name']);
+    $price = floatval($_POST['price']);
+    $category_id = intval($_POST['category_id']);
+    $description = trim($_POST['description']);
+    $photo = '';
+
+    if (isset($_FILES['photo']) && $_FILES['photo']['error'] === 0) {
+        $ext = pathinfo($_FILES['photo']['name'], PATHINFO_EXTENSION);
+        $allowed = ['jpg', 'jpeg', 'png', 'webp'];
+        if (in_array(strtolower($ext), $allowed)) {
+            $photo = 'uploads/products/' . uniqid() . '.' . $ext;
+            move_uploaded_file($_FILES['photo']['tmp_name'], $photo);
+        }
+    }
+
+    $stmt = $pdo->prepare("INSERT INTO products (name, price, category_id, description, photo, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, NOW())");
+    $stmt->execute([$name, $price, $category_id, $description, $photo, $user_id]);
+    $success = "Produit ajouté !";
+}
+
+// === AJOUT BLOG ===
+if (isset($_POST['add_blog'])) {
+    $title = trim($_POST['title']);
+    $content = trim($_POST['content']);
+    $image = '';
+
+    if (isset($_FILES['image']) && $_FILES['image']['error'] === 0) {
+        $ext = pathinfo($_FILES['image']['name'], PATHINFO_EXTENSION);
+        $allowed = ['jpg', 'jpeg', 'png', 'webp'];
+        if (in_array(strtolower($ext), $allowed)) {
+            $image = 'uploads/blogs/' . uniqid() . '.' . $ext;
+            move_uploaded_file($_FILES['image']['tmp_name'], $image);
+        }
+    }
+
+    $stmt = $pdo->prepare("INSERT INTO blog (title, content, author_id, image, published, created_at) VALUES (?, ?, ?, ?, 1, NOW())");
+    $stmt->execute([$title, $content, $user_id, $image]);
+    $blog_success = "Article publié !";
+}
+
+// === RÉCUPÉRER DONNÉES ===
+$categories = $pdo->query("SELECT * FROM categories")->fetchAll(PDO::FETCH_ASSOC);
+
+$user_products = $pdo->prepare("SELECT p.*, c.name as cat_name FROM products p LEFT JOIN categories c ON p.category_id = c.category_id WHERE p.user_id = ? AND p.deleted = 0 ORDER BY p.created_at DESC");
+$user_products->execute([$user_id]);
+$products = $user_products->fetchAll(PDO::FETCH_ASSOC);
+
+$user_blogs = $pdo->prepare("SELECT * FROM blog WHERE author_id = ? ORDER BY created_at DESC");
+$user_blogs->execute([$user_id]);
+$blogs = $user_blogs->fetchAll(PDO::FETCH_ASSOC);
 ?>
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
-    <meta charset="utf-8">
-    <meta content="width=device-width, initial-scale=1.0" name="viewport">
-    <title>Mon Tableau de Bord - YANIXX STORE</title>
-    <meta name="description" content="Tableau de bord utilisateur pour gérer vos commandes et votre profil.">
-    
-    <link href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@300;400;600;700;800;900&display=swap" rel="stylesheet">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tableau de Bord - <?= htmlspecialchars($user_name) ?></title>
+    <link href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="css/bootstrap.min.css">
     <link rel="stylesheet" href="css/font-awesome.min.css">
-    <link rel="stylesheet" href="css/elegant-icons.css">
-    <link rel="stylesheet" href="css/style.css">
-
     <style>
-        body {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            font-family: 'Nunito Sans', sans-serif;
-            margin: 0;
-            padding: 0;
-            min-height: 100vh;
+        :root {
+            --primary: #1e3a8a;
+            --success: #10b981;
+            --danger: #ef4444;
+            --light: #f8fafc;
+            --dark: #1e293b;
         }
-        .dashboard-container {
-            max-width: 1200px;
-            margin: 0 auto;
-            padding: 30px 20px;
+        body { font-family: 'Nunito Sans', sans-serif; background: #f1f5f9; }
+        .sidebar { width: 260px; background: var(--primary); color: white; position: fixed; height: 100%; padding: 20px; }
+        .sidebar h4 { color: #fff; margin-bottom: 30px; }
+        .sidebar a { color: #e2e8f0; display: block; padding: 12px 15px; border-radius: 8px; margin-bottom: 8px; text-decoration: none; }
+        .sidebar a:hover, .sidebar a.active { background: rgba(255,255,255,0.2); }
+        .main-content { margin-left: 260px; padding: 30px; }
+        .card { background: white; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); padding: 20px; margin-bottom: 20px; }
+        .card h5 { color: var(--dark); margin-bottom: 15px; font-weight: 600; }
+        .btn-primary { background: var(--primary); border: none; padding: 10px 20px; border-radius: 8px; }
+        .btn-success { background: var(--success); border: none; }
+        .btn-danger { background: var(--danger); border: none; padding: 6px 12px; font-size: 0.9rem; }
+        .form-control, .form-select { border-radius: 8px; }
+        .product-img, .blog-img { width: 60px; height: 60px; object-fit: cover; border-radius: 8px; }
+        .alert { border-radius: 8px; padding: 12px; margin-bottom: 20px; }
+        .delete-btn { color: var(--danger); cursor: pointer; }
+        .delete-btn:hover { text-decoration: underline; }
+        @media (max-width: 992px) {
+            .sidebar { transform: translateX(-100%); transition: 0.3s; z-index: 1000; }
+            .sidebar.show { transform: translateX(0); }
+            .main-content { margin-left: 0; }
+            .mobile-menu-btn { display: block; }
         }
-        .dashboard-header {
-            background: white;
-            border-radius: 15px;
-            padding: 30px;
-            margin-bottom: 30px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
-        }
-        .dashboard-header h1 {
-            color: #667eea;
-            margin: 0 0 10px 0;
-            font-weight: 800;
-        }
-        .dashboard-header p {
-            color: #6b7280;
-            margin: 0;
-        }
-        .stats-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-            gap: 20px;
-            margin-bottom: 30px;
-        }
-        .stat-card {
-            background: white;
-            border-radius: 15px;
-            padding: 25px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.1);
-            transition: transform 0.3s ease, box-shadow 0.3s ease;
-            text-align: center;
-        }
-        .stat-card:hover {
-            transform: translateY(-5px);
-            box-shadow: 0 15px 40px rgba(0,0,0,0.2);
-        }
-        .stat-card i {
-            font-size: 40px;
-            margin-bottom: 15px;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-        }
-        .stat-card h3 {
-            font-size: 36px;
-            font-weight: 700;
-            color: #1f2937;
-            margin: 10px 0;
-        }
-        .stat-card p {
-            color: #6b7280;
-            margin: 0;
-            font-size: 14px;
-        }
-        .content-section {
-            background: white;
-            border-radius: 15px;
-            padding: 30px;
-            margin-bottom: 30px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.1);
-        }
-        .content-section h2 {
-            color: #667eea;
-            font-weight: 700;
-            margin-bottom: 20px;
-            border-bottom: 3px solid #667eea;
-            padding-bottom: 10px;
-        }
-        .quick-actions {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 15px;
-            margin-bottom: 30px;
-        }
-        .action-btn {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 15px 20px;
-            border-radius: 10px;
-            text-decoration: none;
-            text-align: center;
-            font-weight: 600;
-            transition: transform 0.3s ease, box-shadow 0.3s ease;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 10px;
-        }
-        .action-btn:hover {
-            transform: translateY(-3px);
-            box-shadow: 0 10px 25px rgba(102, 126, 234, 0.4);
-            color: white;
-        }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-            margin-top: 20px;
-        }
-        th, td {
-            padding: 15px;
-            text-align: left;
-            border-bottom: 1px solid #e5e7eb;
-        }
-        th {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            font-weight: 600;
-        }
-        .badge {
-            padding: 5px 15px;
-            border-radius: 20px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        .badge-pending {
-            background: #fef3c7;
-            color: #92400e;
-        }
-        .badge-completed {
-            background: #d1fae5;
-            color: #065f46;
-        }
-        .badge-cancelled {
-            background: #fee2e2;
-            color: #991b1b;
-        }
-        .form-group {
-            margin-bottom: 20px;
-        }
-        .form-group label {
-            display: block;
-            font-weight: 600;
-            color: #374151;
-            margin-bottom: 8px;
-        }
-        .form-group input {
-            width: 100%;
-            padding: 12px;
-            border: 2px solid #e5e7eb;
-            border-radius: 8px;
-            transition: border-color 0.3s ease;
-        }
-        .form-group input:focus {
-            border-color: #667eea;
-            outline: none;
-        }
-        .btn-primary {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 12px 30px;
-            border: none;
-            border-radius: 8px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: transform 0.3s ease;
-        }
-        .btn-primary:hover {
-            transform: translateY(-2px);
-        }
-        .success-message {
-            background: #d1fae5;
-            color: #065f46;
-            padding: 15px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-            text-align: center;
-        }
-        @media (max-width: 768px) {
-            .stats-grid {
-                grid-template-columns: 1fr;
-            }
-            .quick-actions {
-                grid-template-columns: 1fr;
-            }
-        }
+        .mobile-menu-btn { display: none; position: fixed; top: 20px; left: 20px; z-index: 1001; background: var(--primary); color: white; border: none; padding: 10px; border-radius: 8px; }
     </style>
 </head>
 <body>
-    <div class="dashboard-container">
-        <div class="dashboard-header">
-            <h1>Bienvenue, <?php echo htmlspecialchars($userName); ?> ! 👋</h1>
-            <p>Dernière connexion: <?php echo $dateTime; ?></p>
-        </div>
 
-        <?php if (isset($_GET['message'])): ?>
-            <div class="success-message"><?php echo htmlspecialchars($_GET['message']); ?></div>
-        <?php endif; ?>
+    <button class="mobile-menu-btn" onclick="document.getElementById('sidebar').classList.toggle('show')">
+        Menu
+    </button>
 
-        <!-- Actions rapides -->
-        <div class="quick-actions">
-            <a href="shop.php" class="action-btn">
-                <i class="fa fa-shopping-bag"></i> Boutique
-            </a>
-            <a href="cart.php" class="action-btn">
-                <i class="fa fa-shopping-cart"></i> Mon Panier
-            </a>
-            <a href="wishlist.php" class="action-btn">
-                <i class="fa fa-heart"></i> Mes Favoris
-            </a>
-            <a href="contact.php" class="action-btn">
-                <i class="fa fa-envelope"></i> Contact
-            </a>
-            <a href="logout.php" class="action-btn" style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);">
-                <i class="fa fa-sign-out"></i> Déconnexion
-            </a>
-        </div>
+    <div id="sidebar" class="sidebar">
+        <h4><i class="fa fa-user"></i> <?= htmlspecialchars($user_name) ?></h4>
+        <a href="user_dashboard.php" class="active"><i class="fa fa-dashboard"></i> Tableau de bord</a>
+        <a href="shop.php"><i class="fa fa-shopping-bag"></i> Boutique</a>
+        <a href="cart.php"><i class="fa fa-cart-plus"></i> Panier</a>
+        <a href="logout.php"><i class="fa fa-sign-out"></i> Déconnexion</a>
+    </div>
 
-        <!-- Statistiques -->
-        <div class="stats-grid">
-            <div class="stat-card">
-                <i class="fa fa-shopping-cart"></i>
-                <h3><?php echo $totalOrders; ?></h3>
-                <p>Commandes Totales</p>
-            </div>
-            <div class="stat-card">
-                <i class="fa fa-clock-o"></i>
-                <h3><?php echo $pendingOrders; ?></h3>
-                <p>En Attente</p>
-            </div>
-            <div class="stat-card">
-                <i class="fa fa-check-circle"></i>
-                <h3><?php echo $completedOrders; ?></h3>
-                <p>Complétées</p>
-            </div>
-            <div class="stat-card">
-                <i class="fa fa-heart"></i>
-                <h3><?php echo $wishlistCount; ?></h3>
-                <p>Favoris</p>
-            </div>
-        </div>
+    <div class="main-content">
+        <div class="container-fluid">
+            <h2>Tableau de Bord Client</h2>
+            <p>Bienvenue, <strong><?= htmlspecialchars($user_name) ?></strong> !</p>
 
-        <!-- Mes commandes récentes -->
-        <div class="content-section">
-            <h2><i class="fa fa-list"></i> Mes Commandes Récentes</h2>
-            <?php if (empty($orders)): ?>
-                <p>Vous n'avez pas encore passé de commande.</p>
-                <a href="shop.php" class="action-btn" style="display: inline-block; width: auto;">Commencer vos achats</a>
-            <?php else: ?>
-                <table>
-                    <thead>
-                        <tr>
-                            <th>N° Commande</th>
-                            <th>Date</th>
-                            <th>Montant</th>
-                            <th>Statut</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach ($orders as $order): ?>
-                            <tr>
-                                <td>#<?php echo str_pad($order['order_id'], 6, '0', STR_PAD_LEFT); ?></td>
-                                <td><?php echo date('d/m/Y H:i', strtotime($order['created_at'])); ?></td>
-                                <td><?php echo number_format($order['total_amount'] ?? 0, 2); ?> €</td>
-                                <td>
-                                    <?php
-                                    $statusClass = 'badge-pending';
-                                    $statusText = 'En attente';
-                                    if ($order['status'] === 'completed') {
-                                        $statusClass = 'badge-completed';
-                                        $statusText = 'Complétée';
-                                    } elseif ($order['status'] === 'cancelled') {
-                                        $statusClass = 'badge-cancelled';
-                                        $statusText = 'Annulée';
-                                    }
-                                    ?>
-                                    <span class="badge <?php echo $statusClass; ?>"><?php echo $statusText; ?></span>
-                                </td>
-                            </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
+            <?php if (isset($success)): ?>
+                <div class="alert alert-success"><i class="fa fa-check"></i> <?= $success ?></div>
             <?php endif; ?>
-        </div>
+            <?php if (isset($blog_success)): ?>
+                <div class="alert alert-success"><i class="fa fa-check"></i> <?= $blog_success ?></div>
+            <?php endif; ?>
 
-        <!-- Mon profil -->
-        <div class="content-section">
-            <h2><i class="fa fa-user"></i> Mon Profil</h2>
-            <form method="post">
-                <div class="form-group">
-                    <label for="username">Nom d'utilisateur</label>
-                    <input type="text" id="username" name="username" value="<?php echo htmlspecialchars($userInfo['username']); ?>" required>
-                </div>
-                <div class="form-group">
-                    <label for="email">Email</label>
-                    <input type="email" id="email" name="email" value="<?php echo htmlspecialchars($userInfo['email']); ?>" required>
-                </div>
-                <div class="form-group">
-                    <label for="new_password">Nouveau mot de passe (laisser vide pour ne pas changer)</label>
-                    <input type="password" id="new_password" name="new_password" placeholder="Nouveau mot de passe">
-                </div>
-                <button type="submit" name="update_profile" class="btn-primary">
-                    <i class="fa fa-save"></i> Mettre à jour mon profil
-                </button>
-            </form>
+            <!-- Ajouter Produit -->
+            <div class="card">
+                <h5><i class="fa fa-plus"></i> Ajouter un Produit</h5>
+                <form method="POST" enctype="multipart/form-data">
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label>Nom</label>
+                            <input type="text" name="name" class="form-control" required>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label>Prix (CFA)</label>
+                            <input type="number" name="price" class="form-control" step="0.01" required>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label>Catégorie</label>
+                            <select name="category_id" class="form-select" required>
+                                <option value="">Choisir...</option>
+                                <?php foreach ($categories as $cat): ?>
+                                    <option value="<?= $cat['category_id'] ?>"><?= htmlspecialchars($cat['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label>Photo</label>
+                            <input type="file" name="photo" class="form-control" accept="image/*">
+                        </div>
+                        <div class="col-12 mb-3">
+                            <label>Description</label>
+                            <textarea name="description" class="form-control" rows="3"></textarea>
+                        </div>
+                        <div class="col-12">
+                            <button type="submit" name="add_product" class="btn btn-primary">
+                                <i class="fa fa-save"></i> Ajouter
+                            </button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+
+            <!-- Ajouter Blog -->
+            <div class="card">
+                <h5><i class="fa fa-plus"></i> Ajouter un Article</h5>
+                <form method="POST" enctype="multipart/form-data">
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label>Titre</label>
+                            <input type="text" name="title" class="form-control" required>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label>Image</label>
+                            <input type="file" name="image" class="form-control" accept="image/*">
+                        </div>
+                        <div class="col-12 mb-3">
+                            <label>Contenu</label>
+                            <textarea name="content" class="form-control" rows="5" required></textarea>
+                        </div>
+                        <div class="col-12">
+                            <button type="submit" name="add_blog" class="btn btn-success">
+                                <i class="fa fa-paper-plane"></i> Publier
+                            </button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+
+            <!-- Mes Produits -->
+            <div class="card">
+                <h5><i class="fa fa-box"></i> Mes Produits (<?= count($products) ?>)</h5>
+                <?php if (empty($products)): ?>
+                    <p class="text-muted">Aucun produit.</p>
+                <?php else: ?>
+                    <div class="table-responsive">
+                        <table class="table table-hover">
+                            <thead>
+                                <tr>
+                                    <th>Photo</th>
+                                    <th>Nom</th>
+                                    <th>Prix</th>
+                                    <th>Catégorie</th>
+                                    <th>Date</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($products as $p): ?>
+                                    <tr>
+                                        <td><img src="<?= $p['photo'] ?: 'img/product/placeholder.jpg' ?>" class="product-img"></td>
+                                        <td><?= htmlspecialchars($p['name']) ?></td>
+                                        <td><?= number_format($p['price'], 0, ',', ' ') ?> CFA</td>
+                                        <td><?= htmlspecialchars($p['cat_name'] ?? 'N/A') ?></td>
+                                        <td><?= date('d/m/Y', strtotime($p['created_at'])) ?></td>
+                                        <td>
+                                            <a href="?delete_product=<?= $p['product_id'] ?>" 
+                                               class="btn btn-danger btn-sm" 
+                                               onclick="return confirm('Supprimer ce produit ? Cette action est irréversible.')">
+                                                <i class="fa fa-trash"></i>
+                                            </a>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+            </div>
+
+            <!-- Mes Blogs -->
+            <div class="card">
+                <h5><i class="fa fa-newspaper"></i> Mes Articles (<?= count($blogs) ?>)</h5>
+                <?php if (empty($blogs)): ?>
+                    <p class="text-muted">Aucun article.</p>
+                <?php else: ?>
+                    <div class="row">
+                        <?php foreach ($blogs as $b): ?>
+                            <div class="col-md-6 mb-3">
+                                <div class="card h-100">
+                                    <?php if ($b['image']): ?>
+                                        <img src="<?= $b['image'] ?>" class="card-img-top" style="height: 180px; object-fit: cover;">
+                                    <?php endif; ?>
+                                    <div class="card-body">
+                                        <h6 class="card-title"><?= htmlspecialchars($b['title']) ?></h6>
+                                        <p class="text-muted small"><i class="fa fa-calendar"></i> <?= date('d/m/Y', strtotime($b['created_at'])) ?></p>
+                                        <div class="d-flex justify-content-between">
+                                            <a href="blog-details.php?id=<?= $b['blog_id'] ?>" class="btn btn-sm btn-outline-primary">Voir</a>
+                                            <a href="?delete_blog=<?= $b['blog_id'] ?>" 
+                                               class="btn btn-sm btn-danger" 
+                                               onclick="return confirm('Supprimer cet article ?')">
+                                                <i class="fa fa-trash"></i>
+                                            </a>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                <?php endif; ?>
+            </div>
         </div>
     </div>
 
     <script src="js/jquery-3.3.1.min.js"></script>
     <script src="js/bootstrap.min.js"></script>
+    <script>
+        document.addEventListener('click', function(e) {
+            const sidebar = document.getElementById('sidebar');
+            const btn = document.querySelector('.mobile-menu-btn');
+            if (window.innerWidth <= 992 && sidebar.classList.contains('show')) {
+                if (!sidebar.contains(e.target) && !btn.contains(e.target)) {
+                    sidebar.classList.remove('show');
+                }
+            }
+        });
+    </script>
 </body>
 </html>
-<?php
-ob_end_flush();
-?>
+<?php ob_end_flush(); ?>
