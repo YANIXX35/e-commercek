@@ -1,0 +1,9 @@
+{
+    "require": {
+        "v1p3r75/moov-money-api-sdk": "^3.6",
+        "fedapay/fedapay-php": "^0.4.7"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5"
+    }
+}
